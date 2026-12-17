@@ -1,4 +1,3 @@
-# Set environment
 $VARCD = Get-Location
 $env:HOMEPATH = $env:USERPROFILE = $VARCD
 $env:APPDATA = "$VARCD\AppData\Roaming"
@@ -7,229 +6,126 @@ $env:TEMP = $env:TMP = "$VARCD\AppData\Local\Temp"
 $env:JAVA_HOME = "$VARCD\jdk"
 $env:Path = "$env:Path;$VARCD\jdk\bin"
 
-# Fast download function
-function downloadFile($url, $targetFile) {
-    $uri = New-Object "System.Uri" "$url"
-    $request = [System.Net.HttpWebRequest]::Create($uri)
-    $request.set_Timeout(15000)
-    $response = $request.GetResponse()
-    $responseStream = $response.GetResponseStream()
-    $targetStream = New-Object -TypeName System.IO.FileStream -ArgumentList $targetFile, Create
-    $buffer = new-object byte[] 64KB
-    $count = $responseStream.Read($buffer,0,$buffer.length)
-    while ($count -gt 0) {
-        $targetStream.Write($buffer, 0, $count)
-        $count = $responseStream.Read($buffer,0,$buffer.length)
-    }
-    $targetStream.Flush()
-    $targetStream.Close()
-    $targetStream.Dispose()
-    $responseStream.Dispose()
+function Ensure-Aria2 {
+    if (Test-Path "$VARCD\aria2c.exe") { return }
+    Write-Host "Downloading aria2..." -ForegroundColor Yellow
+    $tmp = "$VARCD\aria2_tmp"; New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+    $url = ((Invoke-RestMethod "https://api.github.com/repos/aria2/aria2/releases/latest").assets |
+            Where-Object { $_.name -match "win-64bit-build1\.zip$" } | Select-Object -First 1).browser_download_url
+    if (!$url) { throw "aria2 win-64bit zip not found." }
+    Invoke-WebRequest $url -OutFile "$tmp\aria2.zip" -UseBasicParsing
+    Expand-Archive "$tmp\aria2.zip" -DestinationPath $tmp -Force
+    $exe = Get-ChildItem $tmp -Recurse -Filter aria2c.exe | Select-Object -First 1
+    if (!$exe) { throw "aria2c.exe not found after extraction." }
+    Move-Item $exe.FullName "$VARCD\aria2c.exe" -Force
+    Remove-Item $tmp -Recurse -Force
+    Write-Host "aria2 ready." -ForegroundColor Green
 }
 
-# Async download with 16 threads
-function Download-Async($downloads) {
-    $jobs = @()
-    $throttle = 16
-    $i = 0
-
-    foreach ($dl in $downloads) {
-        while ((Get-Job -State Running).Count -ge $throttle) {
-            Start-Sleep -Milliseconds 50
-        }
-
-        $jobs += Start-Job -ScriptBlock {
-            param($url, $path)
-            $dir = Split-Path $path
-            if (!(Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-            if (!(Test-Path $path)) {
-                try {
-                    $uri = New-Object "System.Uri" "$url"
-                    $request = [System.Net.HttpWebRequest]::Create($uri)
-                    $request.set_Timeout(15000)
-                    $response = $request.GetResponse()
-                    $responseStream = $response.GetResponseStream()
-                    $targetStream = New-Object -TypeName System.IO.FileStream -ArgumentList $path, Create
-                    $buffer = new-object byte[] 64KB
-                    $count = $responseStream.Read($buffer,0,$buffer.length)
-                    while ($count -gt 0) {
-                        $targetStream.Write($buffer, 0, $count)
-                        $count = $responseStream.Read($buffer,0,$buffer.length)
-                    }
-                    $targetStream.Flush()
-                    $targetStream.Close()
-                    $targetStream.Dispose()
-                    $responseStream.Dispose()
-                } catch {}
-            }
-        } -ArgumentList $dl.url, $dl.path
-
-        if (++$i % 100 -eq 0) { Write-Host "Queued $i/$($downloads.Count) downloads..." }
-    }
-
-    $jobs | Wait-Job | Remove-Job
+function Get-File($url, $dest) {
+    $dir = Split-Path $dest
+    if (!(Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    $req = [System.Net.HttpWebRequest]::Create([System.Uri]$url); $req.Timeout = 30000
+    $rs = $req.GetResponse().GetResponseStream()
+    $fs = New-Object System.IO.FileStream $dest, Create
+    $buf = New-Object byte[] 64KB; $n = $rs.Read($buf,0,$buf.Length)
+    while ($n -gt 0) { $fs.Write($buf,0,$n); $n = $rs.Read($buf,0,$buf.Length) }
+    $fs.Flush(); $fs.Close(); $rs.Dispose()
 }
 
-# Create servers.dat NBT file
-function Create-ServersDat($serverIp, $serverPort, $serverName, $outputPath) {
-    Add-Type -AssemblyName System.IO.Compression
+function Get-Files($downloads) {
+    if (!$downloads.Count) { return }
+    Ensure-Aria2
+    $lines = foreach ($d in $downloads) {
+        if (Test-Path $d.path) { continue }
+        $dir = Split-Path $d.path
+        if (!(Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+        $d.url; "  dir=$dir"; "  out=$(Split-Path $d.path -Leaf)"
+    }
+    if (!$lines) { Write-Host "All files present." -ForegroundColor Gray; return }
+    $f = "$env:TEMP\aria2_$([guid]::NewGuid().ToString('N')).txt"
+    [System.IO.File]::WriteAllLines($f, $lines)
+    Write-Host "aria2c: $($downloads.Count) file(s)..." -ForegroundColor Cyan
+    & "$VARCD\aria2c.exe" --input-file="$f" --max-concurrent-downloads=16 --split=16 `
+        --max-connection-per-server=16 --min-split-size=1M --file-allocation=none `
+        --console-log-level=warn --summary-interval=10
+    Remove-Item $f -Force -ErrorAction SilentlyContinue
+    if ($LASTEXITCODE) { Write-Warning "aria2c exit $LASTEXITCODE - some files may be missing." }
+}
 
+function New-ServersDat($ip, $port, $name, $out) {
     $ms = New-Object System.IO.MemoryStream
-    $writer = New-Object System.IO.BinaryWriter($ms)
-
-    # NBT format for servers.dat
-    $writer.Write([byte]10) # TAG_Compound
-    $writer.Write([byte]0)  # Name length
-    $writer.Write([byte]0)
-
-    # TAG_List "servers"
-    $writer.Write([byte]9)  # TAG_List
-    $nameBytes = [System.Text.Encoding]::UTF8.GetBytes("servers")
-    $writer.Write([int16]([System.Net.IPAddress]::HostToNetworkOrder([int16]$nameBytes.Length)))
-    $writer.Write($nameBytes)
-    $writer.Write([byte]10) # List type: TAG_Compound
-    $writer.Write([int32]([System.Net.IPAddress]::HostToNetworkOrder([int32]1)))
-
-    # Server entry
-    $writer.Write([byte]8)  # TAG_String "ip"
-    $ipTagBytes = [System.Text.Encoding]::UTF8.GetBytes("ip")
-    $writer.Write([int16]([System.Net.IPAddress]::HostToNetworkOrder([int16]$ipTagBytes.Length)))
-    $writer.Write($ipTagBytes)
-    $serverAddress = "$serverIp`:$serverPort"
-    $serverAddressBytes = [System.Text.Encoding]::UTF8.GetBytes($serverAddress)
-    $writer.Write([int16]([System.Net.IPAddress]::HostToNetworkOrder([int16]$serverAddressBytes.Length)))
-    $writer.Write($serverAddressBytes)
-
-    $writer.Write([byte]8)  # TAG_String "name"
-    $nameTagBytes = [System.Text.Encoding]::UTF8.GetBytes("name")
-    $writer.Write([int16]([System.Net.IPAddress]::HostToNetworkOrder([int16]$nameTagBytes.Length)))
-    $writer.Write($nameTagBytes)
-    $serverNameBytes = [System.Text.Encoding]::UTF8.GetBytes($serverName)
-    $writer.Write([int16]([System.Net.IPAddress]::HostToNetworkOrder([int16]$serverNameBytes.Length)))
-    $writer.Write($serverNameBytes)
-
-    $writer.Write([byte]0) # TAG_End server compound
-    $writer.Write([byte]0) # TAG_End root compound
-
-    $writer.Flush()
-    [System.IO.File]::WriteAllBytes($outputPath, $ms.ToArray())
-    $writer.Close()
-    $ms.Close()
+    $w  = New-Object System.IO.BinaryWriter($ms)
+    function nbs([string]$s){ $b=[System.Text.Encoding]::UTF8.GetBytes($s); $w.Write([int16][System.Net.IPAddress]::HostToNetworkOrder([int16]$b.Length)); $w.Write($b) }
+    $w.Write([byte]10); $w.Write([byte]0); $w.Write([byte]0)   # TAG_Compound root
+    $w.Write([byte]9); nbs "servers"; $w.Write([byte]10)        # TAG_List
+    $w.Write([int32][System.Net.IPAddress]::HostToNetworkOrder([int32]1))
+    $w.Write([byte]8); nbs "ip";   nbs "${ip}:${port}"          # TAG_String ip
+    $w.Write([byte]8); nbs "name"; nbs $name                    # TAG_String name
+    $w.Write([byte]0); $w.Write([byte]0)                        # TAG_End x2
+    $w.Flush(); [System.IO.File]::WriteAllBytes($out, $ms.ToArray()); $w.Close(); $ms.Close()
 }
 
-# Check Java
+# Java
 if (!(Test-Path "$VARCD\jdk")) {
     Write-Host "Downloading Java..." -ForegroundColor Yellow
-    downloadFile "https://download.java.net/java/GA/jdk24/1f9ff9062db4449d8ca828c504ffae90/36/GPL/openjdk-24_windows-x64_bin.zip" "$VARCD\jdk.zip"
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    Get-File "https://download.visualstudio.microsoft.com/download/pr/b06e42d9-c16f-439b-b399-bd37144ef051/cea72822a5cf5535da447377d52f9da7/microsoft-jdk-25.0.5.1-windows-x64.zip" "$VARCD\jdk.zip"
     [System.IO.Compression.ZipFile]::ExtractToDirectory("$VARCD\jdk.zip", "$VARCD")
     Get-ChildItem "$VARCD\jdk-*" | Rename-Item -NewName { $_.Name -replace '-.*','' }
 }
 
-# Setup directories
-$version = "1.21.6"
-$versionsDir = "$VARCD\versions\$version"
-$librariesDir = "$VARCD\libraries"
-$assetsDir = "$VARCD\assets"
-$minecraftDir = "$VARCD\minecraft"
+$version = "26.3"
+$verDir  = "$VARCD\versions\$version"
+$libDir  = "$VARCD\libraries"
+$assDir  = "$VARCD\assets"
+$mcDir   = "$VARCD\minecraft"
+@($verDir,$libDir,$assDir,$mcDir,$env:TEMP) | ForEach-Object { New-Item -ItemType Directory -Force -Path $_ | Out-Null }
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-@($versionsDir, $librariesDir, $assetsDir, $minecraftDir) | ForEach-Object {
-    New-Item -ItemType Directory -Force -Path $_ | Out-Null
-}
+Write-Host "Fetching Minecraft $version metadata..." -ForegroundColor Green
+$vj = Invoke-RestMethod ((Invoke-RestMethod "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json").versions |
+      Where-Object id -eq $version | Select-Object -First 1).url
+$vj | ConvertTo-Json -Depth 100 | Out-File "$verDir\$version.json"
 
-Write-Host "Downloading Minecraft $version..." -ForegroundColor Green
-
-# Get version data
-$manifest = Invoke-RestMethod "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
-$versionData = $manifest.versions | Where-Object { $_.id -eq $version }
-$versionJson = Invoke-RestMethod $versionData.url
-$versionJson | ConvertTo-Json -Depth 100 | Out-File "$versionsDir\$version.json"
-
-# Prepare download list
-$downloads = @()
-
-# Client JAR
-$downloads += @{url=$versionJson.downloads.client.url; path="$versionsDir\$version.jar"}
-
-# Libraries
-foreach ($lib in $versionJson.libraries) {
+# Client + libraries
+$dl = @(@{ url=$vj.downloads.client.url; path="$verDir\$version.jar" })
+foreach ($lib in $vj.libraries) {
     if ($lib.rules) {
-        $allowed = $false
-        foreach ($rule in $lib.rules) {
-            if ($rule.action -eq "allow" -and (!$rule.os -or $rule.os.name -eq "windows")) { $allowed = $true }
-            if ($rule.action -eq "disallow" -and $rule.os.name -eq "windows") { $allowed = $false }
+        $ok = $false
+        foreach ($r in $lib.rules) {
+            if ($r.action -eq "allow"    -and (!$r.os -or $r.os.name -eq "windows")) { $ok = $true  }
+            if ($r.action -eq "disallow" -and $r.os.name -eq "windows")              { $ok = $false }
         }
-        if (!$allowed) { continue }
+        if (!$ok) { continue }
     }
-
-    $artifact = $lib.downloads.artifact
-    if (!$artifact -and $lib.downloads.classifiers -and $lib.natives) {
-        $nativeKey = $lib.natives.'windows'
-        if ($nativeKey) { $artifact = $lib.downloads.classifiers.$nativeKey }
+    $a = $lib.downloads.artifact
+    if (!$a -and $lib.downloads.classifiers -and $lib.natives.'windows') {
+        $a = $lib.downloads.classifiers.($lib.natives.'windows')
     }
-
-    if ($artifact) {
-        $downloads += @{url=$artifact.url; path="$librariesDir\$($artifact.path)"}
-    }
+    if ($a) { $dl += @{ url=$a.url; path="$libDir\$($a.path)" } }
 }
+Get-Files $dl
 
-# Download client and libraries
-Write-Host "Downloading client and libraries...This may take 1-5 minutes to start..." -ForegroundColor Cyan
-Download-Async $downloads
-
-# Download assets using Mojang's asset index
-Write-Host "Downloading asset index..." -ForegroundColor Cyan
-$assetsIndexDir = "$assetsDir\indexes"
-$assetsObjectsDir = "$assetsDir\objects"
-New-Item -ItemType Directory -Force -Path $assetsIndexDir, $assetsObjectsDir | Out-Null
-
-# Download asset index
-$assetIndexUrl = $versionJson.assetIndex.url
-$assetIndexPath = "$assetsIndexDir\$($versionJson.assetIndex.id).json"
-downloadFile $assetIndexUrl $assetIndexPath
-
-# Parse asset index
-$assetIndex = Get-Content $assetIndexPath | ConvertFrom-Json
-
-# Prepare asset downloads
-Write-Host "Preparing asset downloads..." -ForegroundColor Cyan
-$assetDownloads = @()
-foreach ($asset in $assetIndex.objects.PSObject.Properties) {
-    $hash = $asset.Value.hash
-    $hashPrefix = $hash.Substring(0, 2)
-    $assetPath = "$assetsObjectsDir\$hashPrefix\$hash"
-
-    if (!(Test-Path $assetPath)) {
-        $assetDownloads += @{
-            url = "https://resources.download.minecraft.net/$hashPrefix/$hash"
-            path = $assetPath
-        }
-    }
+# Assets
+$idxDir = "$assDir\indexes"; $objDir = "$assDir\objects"
+New-Item -ItemType Directory -Force -Path $idxDir,$objDir | Out-Null
+$idxPath = "$idxDir\$($vj.assetIndex.id).json"
+Get-File $vj.assetIndex.url $idxPath
+$adl = foreach ($a in (Get-Content $idxPath | ConvertFrom-Json).objects.PSObject.Properties) {
+    $h = $a.Value.hash; $p = "$objDir\$($h.Substring(0,2))\$h"
+    if (!(Test-Path $p)) { @{ url="https://resources.download.minecraft.net/$($h.Substring(0,2))/$h"; path=$p } }
 }
+Write-Host "Downloading $($adl.Count) assets..." -ForegroundColor Cyan
+Get-Files $adl
+Write-Host "Assets done." -ForegroundColor Green
 
-Write-Host "Downloading $($assetDownloads.Count) assets..." -ForegroundColor Cyan
-Download-Async $assetDownloads
-Write-Host "Assets downloaded successfully!" -ForegroundColor Green
+New-ServersDat "tunnel.rmccurdy.com" "55631" "RMcCurdy Server" "$mcDir\servers.dat"
 
-# Create servers.dat
-Write-Host "Creating servers.dat..." -ForegroundColor Cyan
-Create-ServersDat "tunnel.rmccurdy.com" "55631" "RMcCurdy Server" "$minecraftDir\servers.dat"
+$cp = (@("%~dp0versions\$version\$version.jar") + (Get-ChildItem $libDir -Recurse -Filter *.jar |
+       ForEach-Object { "%~dp0libraries\" + $_.FullName.Substring($libDir.Length+1) })) -join ";"
 
-# Build classpath with relative paths from script directory
-$classpathItems = @("%~dp0versions\$version\$version.jar")
-$classpathItems += (Get-ChildItem -Path $librariesDir -Recurse -Filter *.jar | ForEach-Object { 
-    "%~dp0libraries\" + $_.FullName.Substring($librariesDir.Length + 1)
-})
-$classpath = $classpathItems -join ";"
+$launchBat = "@echo off`r`nset /p PlayerName=`"Enter Minecraft Username: `"`r`n`"%~dp0jdk\bin\javaw.exe`" -Xmx2G -Xms1G -cp `"$cp`" net.minecraft.client.main.Main --version $version --accessToken 0 --userProperties {} --gameDir `"%~dp0minecraft`" --assetsDir `"%~dp0assets`" --assetIndex $($vj.assetIndex.id) --username `"%PlayerName%`""
+[System.IO.File]::WriteAllText("$VARCD\launch_$version.bat", $launchBat, [System.Text.Encoding]::ASCII)
 
-# Create launch script - stay in script directory, not minecraft directory
-$launchScript = @"
-@echo off
-set /p PlayerName="Enter Minecraft Username: "
-"%~dp0jdk\bin\javaw.exe" -Xmx2G -Xms1G -cp "$classpath" net.minecraft.client.main.Main --version $version --accessToken 0 --userProperties {} --gameDir "%~dp0minecraft" --assetsDir "%~dp0assets" --assetIndex $($versionJson.assetIndex.id) --username "%PlayerName%"
-"@
-
-$launchScript | Out-File "$VARCD\launch_$version.bat" -Encoding ASCII
-
-Write-Host "`nComplete! Launch: $VARCD\launch_$version.bat" -ForegroundColor Green
+Write-Host "Complete! Launch: $VARCD\launch_$version.bat" -ForegroundColor Green
 Start-Process "$VARCD\launch_$version.bat"
