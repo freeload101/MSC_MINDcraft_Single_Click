@@ -48,10 +48,7 @@ function Get-Files($downloads) {
     $f = "$env:TEMP\aria2_$([guid]::NewGuid().ToString('N')).txt"
     [System.IO.File]::WriteAllLines($f, $lines)
     Write-Host "aria2c: $($downloads.Count) file(s)..." -ForegroundColor Cyan
-    & "$VARCD\aria2c.exe" --input-file="$f" --max-concurrent-downloads=16 `\
-        --min-split-size=1M --file-allocation=none `\
-        --console-log-level=warn --summary-interval=10 `\
-        --retry-wait=2 --max-file-not-found=3 --max-tries=9
+    & "$VARCD\aria2c.exe" --input-file="$f" --max-concurrent-downloads=16 --min-split-size=1M --file-allocation=none --console-log-level=warn --summary-interval=10 --retry-wait=2 --max-file-not-found=3 --max-tries=9
     Remove-Item $f -Force -ErrorAction SilentlyContinue
 }
 
