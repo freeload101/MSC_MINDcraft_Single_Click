@@ -85,20 +85,16 @@ function Show-VersionPicker {
     $lb = New-Object System.Windows.Forms.ListBox
     $lb.Location = New-Object System.Drawing.Point(10,10)
     $lb.Size = New-Object System.Drawing.Size(360,380)
-    foreach ($v in $manifest.versions) { [void]$lb.Items.Add($v.id) }
-    $chosen = $null
+    foreach ($v in $manifest.versions) { if ($v.id -notmatch '-') { [void]$lb.Items.Add($v.id) } }
     $btn = New-Object System.Windows.Forms.Button
     $btn.Location = New-Object System.Drawing.Point(10,400)
     $btn.Size = New-Object System.Drawing.Size(360,40)
     $btn.Text = "Download Selected Version"
-    $btn.Add_Click({
-        if (-not $lb.SelectedItem) { [System.Windows.Forms.MessageBox]::Show("Please select a version","Error"); return }
-        $script:chosen = $lb.SelectedItem
-        $form.Close()
-    })
+    $btn.Add_Click({ $form.Close() })
     $form.Controls.AddRange(@($lb,$btn))
+    $script:__mcForm = $form
+    $script:__mcListbox = $lb
     [void]$form.ShowDialog()
-    return $chosen
 }
 
 
@@ -112,7 +108,10 @@ function Get-Metadata($version) {
 
 # Resolve chosen version: CLI arg -> picker -> fallback
 if (-not $Version) {
-    try { $Version = Show-VersionPicker } catch {
+    try {
+        Show-VersionPicker
+        if ($__mcListbox.SelectedItem) { $Version = $__mcListbox.SelectedItem }
+    } catch {
         Write-Warning "Could not load Minecraft version list (network/Mojang down?). Falling back to 1.21.5."
     }
 }
